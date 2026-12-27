@@ -36,6 +36,23 @@ CREATE TABLE IF NOT EXISTS signup_rate_limits (
 );
 CREATE INDEX IF NOT EXISTS signup_rate_limits_updated_at_idx ON signup_rate_limits(updated_at);
 
+CREATE TABLE IF NOT EXISTS pending_signups (
+  email text PRIMARY KEY,
+  full_name text NOT NULL DEFAULT '',
+  token_hash text NOT NULL UNIQUE,
+  expires_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS pending_signups_expires_at_idx ON pending_signups(expires_at);
+
+CREATE TABLE IF NOT EXISTS password_resets (
+  user_id uuid PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+  token_hash text NOT NULL UNIQUE,
+  expires_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS pets (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   owner_id uuid NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
