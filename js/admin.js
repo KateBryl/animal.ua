@@ -105,6 +105,7 @@
 
   function auditDescription(event) {
     if (event.action === 'account.password_changed') return 'пароль змінено; активні сеанси завершено';
+    if (event.action === 'account.password_reset') return 'пароль відновлено через email; сеанси завершено';
     const changes = event.details || {};
     const parts = [];
     if (changes.role) parts.push(`тип: ${roleLabel(changes.role.from)} → ${roleLabel(changes.role.to)}`);
@@ -121,8 +122,8 @@
         const row = node('article','audit-row');
         row.append(node('time','audit-date',new Date(event.created_at).toLocaleString('uk-UA')));
         const description = node('div','audit-description',`${event.target_email || 'Видалений обліковий запис'} — ${auditDescription(event)}`);
-        description.append(node('span','audit-actor',`Адміністратор: ${event.actor_email || 'обліковий запис видалено'}`));
-        row.append(description,node('span','audit-change',event.action === 'account.password_changed' ? 'Пароль' : event.action)); return row;
+        description.append(node('span','audit-actor',`${event.action === 'account.password_reset' ? 'Користувач' : 'Адміністратор'}: ${event.actor_email || 'обліковий запис видалено'}`));
+        row.append(description,node('span','audit-change',event.action.startsWith('account.password_') ? 'Пароль' : event.action)); return row;
       }));
     } catch (error) { list.replaceChildren(node('p','admin-message is-error',`Не вдалося завантажити історію змін: ${error.message}`)); }
   }

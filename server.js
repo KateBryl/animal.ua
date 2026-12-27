@@ -5,6 +5,7 @@ const crypto = require('node:crypto');
 const net = require('node:net');
 const { promisify } = require('node:util');
 const { Pool } = require('pg');
+const nodemailer = require('nodemailer');
 
 const ROOT = __dirname;
 const envFile = path.join(ROOT, '.env');
@@ -21,10 +22,32 @@ if (fs.existsSync(envFile)) {
 const PORT = Number(process.env.PORT || 3000);
 const DATABASE_URL = process.env.DATABASE_URL || '';
 const AUTH_SECRET = process.env.AUTH_SECRET || process.env.FILE_SIGNING_KEY || '';
+const SMTP_HOST = process.env.SMTP_HOST || '';
+const SMTP_PORT = Number(process.env.SMTP_PORT || 587);
+const SMTP_USER = process.env.SMTP_USER || '';
+const SMTP_PASSWORD = process.env.SMTP_PASSWORD || '';
+const EMAIL_FROM = process.env.EMAIL_FROM || '';
+const APP_BASE_URL = (process.env.APP_BASE_URL || 'https://dev.animal.ua').replace(/\/+$/, '');
+// Mail from a dev.* site is visibly marked so it cannot be mistaken for production.
+const DEV_SITE = /^https?:\/\/dev\./i.test(APP_BASE_URL);
+const MAIL_TAG = DEV_SITE ? '[DEV] ' : '';
+const MAIL_NOTE = DEV_SITE ? `Це лист з тестового сайту (DEV): ${APP_BASE_URL}\n` : '';
+const MAIL_NOTE_HTML = DEV_SITE ? `<p style="padding:8px 12px;background:#fff3cd;border-radius:6px"><b>DEV:</b> лист з тестового сайту ${APP_BASE_URL}</p>` : '';
+const smtpAuthValid = Boolean(SMTP_USER) === Boolean(SMTP_PASSWORD);
+const emailTransport = SMTP_HOST && EMAIL_FROM && smtpAuthValid && Number.isInteger(SMTP_PORT) && SMTP_PORT > 0 && SMTP_PORT < 65536
+  ? nodemailer.createTransport({
+      host:SMTP_HOST, port:SMTP_PORT, secure:process.env.SMTP_SECURE === 'true' || SMTP_PORT === 465,
+      requireTLS:SMTP_PORT !== 465, ...(SMTP_USER ? { auth:{user:SMTP_USER,pass:SMTP_PASSWORD} } : {}),
+      connectionTimeout:10000, greetingTimeout:10000, socketTimeout:20000,
+      disableFileAccess:true, disableUrlAccess:true
+    })
+  : null;
 const pool = DATABASE_URL ? new Pool({ connectionString: DATABASE_URL, max: 10 }) : null;
 const uploadsDir = path.join(ROOT, 'uploads');
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.svg': 'image/svg+xml', '.webp': 'image/webp', '.ico': 'image/x-icon' };
 const scrypt = promisify(crypto.scrypt);
+// Only pages and their assets are public. Uploads are served solely through signed /api/files links.
+const PUBLIC_FILE = /^(?:[^/]+\.html|(?:css|js|img|extracted_logos)\/.+)$/;
 const PHONE_ERROR = 'Вкажіть номер у форматі 0XXXXXXXXX або +код країни та номер.';
 
 function json(res, status, data) {
@@ -91,7 +114,47 @@ async function consumeSignupLimit(type, value, maxHits, windowSeconds) {
       window_started_at = CASE WHEN signup_rate_limits.window_started_at <= now() - make_interval(secs => $2) THEN now() ELSE signup_rate_limits.window_started_at END,
       updated_at = now()
     RETURNING hits`, [signupLimitHash(type, value), windowSeconds]);
-  if (result.rows[0].hits > maxHits) throw Object.assign(new Error('Забагато спроб реєстрації. Спробуйте пізніше.'), { status:429 });
+  if (result.rows[0].hits > maxHits) throw Object.assign(new Error('Забагато спроб. Спробуйте пізніше.'), { status:429 });
+}
+
+async function sendPasswordSetupEmail(email, token) {
+  if (!emailTransport) throw Object.assign(new Error('Email delivery is not configured.'), { status:503 });
+  const url = new URL('/set-password.html', APP_BASE_URL);
+  url.searchParams.set('token', token);
+  const link = url.href;
+  await emailTransport.sendMail({
+    from:EMAIL_FROM, to:email, subject:`${MAIL_TAG}Встановіть пароль для Animal.ua`,
+    text:`${MAIL_NOTE}Завершіть реєстрацію в Animal.ua, встановивши пароль: ${link}\nПосилання дійсне протягом 60 хвилин. Якщо ви не реєструвалися, проігноруйте цей лист.`,
+    html:`<div style="font-family:Arial,sans-serif;line-height:1.6;color:#242126">${MAIL_NOTE_HTML}<h1 style="font-size:22px">Завершіть реєстрацію в Animal.ua</h1><p>Натисніть кнопку нижче, щоб встановити пароль. Посилання дійсне протягом 60 хвилин.</p><p><a href="${link}" style="display:inline-block;padding:12px 18px;border-radius:8px;background:#d96f21;color:#fff;text-decoration:none;font-weight:bold">Встановити пароль</a></p><p>Якщо ви не реєструвалися в Animal.ua, проігноруйте цей лист.</p></div>`
+  });
+}
+
+async function sendPasswordResetEmail(email, token) {
+  const url = new URL('/set-password.html', APP_BASE_URL);
+  url.searchParams.set('token', token);
+  url.searchParams.set('reset', '1');
+  const link = url.href;
+  await emailTransport.sendMail({
+    from:EMAIL_FROM, to:email, subject:`${MAIL_TAG}Відновлення пароля Animal.ua`,
+    text:`${MAIL_NOTE}Щоб задати новий пароль Animal.ua, відкрийте посилання: ${link}\nПосилання дійсне протягом 60 хвилин і спрацює один раз. Якщо ви не просили відновлення, проігноруйте цей лист: пароль не зміниться.`,
+    html:`<div style="font-family:Arial,sans-serif;line-height:1.6;color:#242126">${MAIL_NOTE_HTML}<h1 style="font-size:22px">Відновлення пароля Animal.ua</h1><p>Натисніть кнопку нижче, щоб задати новий пароль. Посилання дійсне протягом 60 хвилин і спрацює один раз.</p><p><a href="${link}" style="display:inline-block;padding:12px 20px;background:#d96f20;color:#fff;border-radius:8px;text-decoration:none">Задати новий пароль</a></p><p>Якщо ви не просили відновлення, проігноруйте цей лист: пароль не зміниться.</p></div>`
+  });
+}
+
+// Runs after the response is sent, so timing does not reveal whether the account exists.
+async function issuePasswordReset(email) {
+  const found = await pool.query('SELECT id FROM profiles WHERE email=$1 AND is_active=true', [email]);
+  if (!found.rowCount) return;
+  const userId = found.rows[0].id, token = makeToken(), hashedToken = tokenHash(token);
+  await pool.query(`INSERT INTO password_resets(user_id,token_hash,expires_at)
+    VALUES($1,$2,now()+interval '1 hour')
+    ON CONFLICT(user_id) DO UPDATE SET token_hash=EXCLUDED.token_hash,expires_at=EXCLUDED.expires_at,created_at=now()`,
+  [userId, hashedToken]);
+  try { await sendPasswordResetEmail(email, token); }
+  catch (error) {
+    await pool.query('DELETE FROM password_resets WHERE user_id=$1 AND token_hash=$2', [userId, hashedToken]);
+    throw error;
+  }
 }
 
 async function listAccounts(res, url) {
@@ -136,7 +199,10 @@ async function updateAccount(req, res, actor, targetId) {
     if (!Object.keys(changes).length) { await client.query('COMMIT'); return json(res,200,{account:before,changed:false}); }
 
     const updated = await client.query('UPDATE profiles SET role=$2,is_active=$3,updated_at=now() WHERE id=$1 RETURNING id,email,full_name,role,is_admin,is_active,created_at', [targetId,nextRole,nextActive]);
-    if (!nextActive) await client.query('DELETE FROM app_sessions WHERE user_id=$1', [targetId]);
+    if (!nextActive) {
+      await client.query('DELETE FROM app_sessions WHERE user_id=$1', [targetId]);
+      await client.query('DELETE FROM password_resets WHERE user_id=$1', [targetId]);
+    }
     await client.query('INSERT INTO admin_audit_log(actor_id,target_user_id,action,details) VALUES($1,$2,$3,$4::jsonb)', [actor.id,targetId,'account.updated',JSON.stringify(changes)]);
     await client.query('COMMIT');
     return json(res,200,{account:updated.rows[0],changed:true});
@@ -157,6 +223,7 @@ async function resetAccountPassword(req, res, actor, targetId) {
     if (!found.rowCount) throw Object.assign(new Error('Обліковий запис не знайдено.'), { status:404 });
     const salt = crypto.randomBytes(16), hash = await scrypt(password, salt, 64);
     await client.query('UPDATE profiles SET password_hash=$2,password_salt=$3,updated_at=now() WHERE id=$1', [targetId,hash.toString('hex'),salt.toString('hex')]);
+    await client.query('DELETE FROM password_resets WHERE user_id=$1', [targetId]);
     if (targetId === actor.id) {
       const access = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
       await client.query('DELETE FROM app_sessions WHERE user_id=$1 AND access_hash<>$2', [targetId,tokenHash(access)]);
@@ -236,18 +303,86 @@ async function handleApi(req, res, url) {
     return fs.createReadStream(file).pipe(res);
   }
   if (req.method === 'POST' && route === '/api/auth/signup') {
-    const body = await readJson(req), email = emailOf(body.email), password = String(body.password || '');
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 8) throw Object.assign(new Error('Вкажіть коректний email і пароль не коротший за 8 символів.'), { status:400 });
+    const body = await readJson(req), email = emailOf(body.email);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw Object.assign(new Error('Вкажіть коректний email.'), { status:400 });
     const elapsed = Date.now() - Number(body.startedAt);
     if (String(body.website || '').trim() || !Number.isFinite(elapsed) || elapsed < 2500) throw Object.assign(new Error('Не вдалося підтвердити реєстрацію. Оновіть сторінку та спробуйте ще раз.'), { status:400 });
     await consumeSignupLimit('ip', signupClientIp(req), 10, 60 * 60);
     await consumeSignupLimit('email', email, 5, 24 * 60 * 60);
     if (crypto.randomInt(100) === 0) await pool.query("DELETE FROM signup_rate_limits WHERE updated_at < now() - interval '2 days'");
-    const salt = crypto.randomBytes(16), hash = await scrypt(password, salt, 64);
-    try {
-      const result = await pool.query('INSERT INTO profiles(email,password_hash,password_salt,full_name) VALUES($1,$2,$3,$4) RETURNING *', [email,hash.toString('hex'),salt.toString('hex'),String(body.fullName||'').slice(0,160)]);
-      const session = await createSession(result.rows[0].id); return json(res, 200, authResult(publicUser(result.rows[0]),session.access,session.refresh));
-    } catch (error) { if (error.code==='23505') throw Object.assign(new Error('Користувач із таким email вже існує.'),{status:409}); throw error; }
+    if (!emailTransport) throw Object.assign(new Error('Реєстрація через email ще не налаштована. Спробуйте пізніше.'), { status:503 });
+    await pool.query("DELETE FROM pending_signups WHERE expires_at < now()");
+    const existing = await pool.query('SELECT 1 FROM profiles WHERE email=$1', [email]);
+    if (!existing.rowCount) {
+      const token = makeToken(), hashedToken = tokenHash(token);
+      await pool.query(`INSERT INTO pending_signups(email,full_name,token_hash,expires_at,updated_at)
+        VALUES($1,$2,$3,now()+interval '1 hour',now())
+        ON CONFLICT(email) DO UPDATE SET full_name=EXCLUDED.full_name,token_hash=EXCLUDED.token_hash,expires_at=EXCLUDED.expires_at,updated_at=now()`,
+      [email,String(body.fullName||'').slice(0,160),hashedToken]);
+      try { await sendPasswordSetupEmail(email,token); }
+      catch (error) {
+        await pool.query('DELETE FROM pending_signups WHERE email=$1 AND token_hash=$2', [email,hashedToken]);
+        console.error(`[email] Password setup message failed: ${error.message}`);
+        throw Object.assign(new Error('Не вдалося надіслати лист. Спробуйте пізніше.'), { status:503 });
+      }
+    }
+    return json(res,202,{ok:true,message:'Якщо цю адресу можна зареєструвати, на неї надійде лист із посиланням для встановлення пароля.'});
+  }
+  if (req.method === 'POST' && route === '/api/auth/complete-signup') {
+    const body=await readJson(req,16*1024),token=String(body.token||''),password=String(body.password||'');
+    if(!/^[A-Za-z0-9_-]{43}$/.test(token))throw Object.assign(new Error('Посилання некоректне або застаріле. Запросіть нове.'),{status:400});
+    if(password.length<8||password.length>1024)throw Object.assign(new Error('Пароль має містити від 8 до 1024 символів.'),{status:400});
+    const client=await pool.connect();let user;
+    try{
+      await client.query('BEGIN');
+      const pending=await client.query('SELECT email,full_name FROM pending_signups WHERE token_hash=$1 AND expires_at>now() FOR UPDATE',[tokenHash(token)]);
+      if(!pending.rowCount)throw Object.assign(new Error('Посилання некоректне або застаріле. Запросіть нове.'),{status:400});
+      const salt=crypto.randomBytes(16),hash=await scrypt(password,salt,64);
+      const result=await client.query('INSERT INTO profiles(email,password_hash,password_salt,full_name) VALUES($1,$2,$3,$4) RETURNING *',[pending.rows[0].email,hash.toString('hex'),salt.toString('hex'),pending.rows[0].full_name]);
+      user=result.rows[0];
+      await client.query('DELETE FROM pending_signups WHERE email=$1',[user.email]);
+      await client.query('COMMIT');
+    }catch(error){
+      await client.query('ROLLBACK');
+      if(error.code==='23505')throw Object.assign(new Error('Цей email уже зареєстрований. Увійдіть або запросіть нове посилання.'),{status:409});
+      throw error;
+    }finally{client.release();}
+    const session=await createSession(user.id);
+    return json(res,201,authResult(publicUser(user),session.access,session.refresh));
+  }
+  if (req.method === 'POST' && route === '/api/auth/forgot-password') {
+    const body = await readJson(req, 16 * 1024), email = emailOf(body.email);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw Object.assign(new Error('Вкажіть коректний email.'), { status:400 });
+    const elapsed = Date.now() - Number(body.startedAt);
+    if (String(body.website || '').trim() || !Number.isFinite(elapsed) || elapsed < 2500) throw Object.assign(new Error('Не вдалося надіслати запит. Оновіть сторінку та спробуйте ще раз.'), { status:400 });
+    await consumeSignupLimit('reset-ip', signupClientIp(req), 10, 60 * 60);
+    await consumeSignupLimit('reset-email', email, 3, 60 * 60);
+    if (!emailTransport) throw Object.assign(new Error('Відновлення пароля через email ще не налаштоване. Спробуйте пізніше.'), { status:503 });
+    issuePasswordReset(email).catch((error) => console.error(`[email] Password reset message failed: ${error.message}`));
+    return json(res,202,{ok:true,message:'Якщо акаунт із такою адресою існує, на неї надійде лист із посиланням для зміни пароля.'});
+  }
+  if (req.method === 'POST' && route === '/api/auth/reset-password') {
+    const body=await readJson(req,16*1024),token=String(body.token||''),password=String(body.password||'');
+    const invalid=()=>Object.assign(new Error('Посилання некоректне або застаріле. Запросіть нове.'),{status:400});
+    if(!/^[A-Za-z0-9_-]{43}$/.test(token))throw invalid();
+    if(password.length<8||password.length>1024)throw Object.assign(new Error('Пароль має містити від 8 до 1024 символів.'),{status:400});
+    const client=await pool.connect();
+    try{
+      await client.query('BEGIN');
+      const owner=await client.query('SELECT user_id FROM password_resets WHERE token_hash=$1',[tokenHash(token)]);
+      if(!owner.rowCount)throw invalid();
+      const userId=owner.rows[0].user_id;
+      await client.query('SELECT 1 FROM profiles WHERE id=$1 FOR UPDATE',[userId]);
+      const used=await client.query('DELETE FROM password_resets WHERE token_hash=$1 AND expires_at>now() RETURNING user_id',[tokenHash(token)]);
+      if(!used.rowCount)throw invalid();
+      const salt=crypto.randomBytes(16),hash=await scrypt(password,salt,64);
+      const updated=await client.query('UPDATE profiles SET password_hash=$2,password_salt=$3,updated_at=now() WHERE id=$1 AND is_active=true',[userId,hash.toString('hex'),salt.toString('hex')]);
+      if(!updated.rowCount)throw invalid();
+      await client.query('DELETE FROM app_sessions WHERE user_id=$1',[userId]);
+      await client.query('INSERT INTO admin_audit_log(actor_id,target_user_id,action,details) VALUES($1,$1,$2,$3::jsonb)',[userId,'account.password_reset',JSON.stringify({sessions_revoked:true})]);
+      await client.query('COMMIT');
+    }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
+    return json(res,200,{ok:true});
   }
   if (req.method === 'POST' && route === '/api/auth/login') {
     const body = await readJson(req), result = await pool.query('SELECT * FROM profiles WHERE email=$1',[emailOf(body.email)]), user=result.rows[0];
@@ -296,6 +431,7 @@ async function handleApi(req, res, url) {
         if(storedHash.length!==suppliedHash.length||!crypto.timingSafeEqual(suppliedHash,storedHash))throw Object.assign(new Error('Поточний пароль неправильний.'),{status:401});
         const nextSalt=crypto.randomBytes(16),nextHash=await scrypt(newPassword,nextSalt,64);
         await client.query('UPDATE profiles SET password_hash=$2,password_salt=$3,updated_at=now() WHERE id=$1',[id,nextHash.toString('hex'),nextSalt.toString('hex')]);
+        await client.query('DELETE FROM password_resets WHERE user_id=$1',[id]);
         const access=(req.headers.authorization||'').replace(/^Bearer\s+/i,'');
         await client.query('DELETE FROM app_sessions WHERE user_id=$1 AND access_hash<>$2',[id,tokenHash(access)]);
         await client.query('COMMIT');
@@ -353,7 +489,7 @@ async function main(){
   }
   await fs.promises.mkdir(uploadsDir,{recursive:true,mode:0o700});
   const server=http.createServer(async(req,res)=>{
-    try{const url=new URL(req.url,`http://${req.headers.host||'localhost'}`);if(url.pathname.startsWith('/api/'))return await handleApi(req,res,url);if(req.method!=='GET'&&req.method!=='HEAD')return json(res,405,{error:'Method not allowed'});let pathname=decodeURIComponent(url.pathname);if(pathname==='/')pathname='/index.html';if(pathname==='/admin'||pathname==='/admin/')pathname='/admin.html';if(pathname.split('/').some(x=>x.startsWith('.'))||pathname==='/server.js')return json(res,404,{error:'Not found'});const file=path.resolve(ROOT,`.${pathname}`);if(!file.startsWith(ROOT+path.sep))return json(res,403,{error:'Forbidden'});const stat=await fs.promises.stat(file);if(!stat.isFile())return json(res,404,{error:'Not found'});const headers={'content-type':MIME[path.extname(file).toLowerCase()]||'application/octet-stream','content-length':stat.size};if(path.extname(file).toLowerCase()==='.html')headers['cache-control']='no-store';res.writeHead(200,headers);if(req.method==='HEAD')return res.end();fs.createReadStream(file).pipe(res);}catch(e){if(req.url?.startsWith('/api/'))console.error(`[api] ${req.method} ${req.url.split('?')[0]}: ${e.message}`);json(res,e.status||500,{error:e.message||'Internal server error'});}
+    try{const url=new URL(req.url,`http://${req.headers.host||'localhost'}`);if(url.pathname.startsWith('/api/'))return await handleApi(req,res,url);if(req.method!=='GET'&&req.method!=='HEAD')return json(res,405,{error:'Method not allowed'});let pathname=decodeURIComponent(url.pathname);if(pathname==='/')pathname='/index.html';if(pathname==='/admin'||pathname==='/admin/')pathname='/admin.html';const file=path.resolve(ROOT,`.${pathname}`);if(!file.startsWith(ROOT+path.sep))return json(res,403,{error:'Forbidden'});const relative=path.relative(ROOT,file).split(path.sep).join('/');if(!PUBLIC_FILE.test(relative)||relative.split('/').some(x=>x.startsWith('.')))return json(res,404,{error:'Not found'});const stat=await fs.promises.stat(file);if(!stat.isFile())return json(res,404,{error:'Not found'});const headers={'content-type':MIME[path.extname(file).toLowerCase()]||'application/octet-stream','content-length':stat.size};if(path.extname(file).toLowerCase()==='.html')headers['cache-control']='no-store';res.writeHead(200,headers);if(req.method==='HEAD')return res.end();fs.createReadStream(file).pipe(res);}catch(e){if(req.url?.startsWith('/api/'))console.error(`[api] ${req.method} ${req.url.split('?')[0]}: ${e.message}`);json(res,e.status||500,{error:e.message||'Internal server error'});}
   });
   server.listen(PORT,'0.0.0.0',()=>console.log(`Animal.ua connected to PostgreSQL; listening on http://localhost:${PORT}`));
 }
